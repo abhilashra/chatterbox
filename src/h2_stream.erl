@@ -4,9 +4,11 @@
 %% Public API
 -export([
          start_link/5,
+         start/5,
          send_event/2,
          send_pp/2,
          send_data/2,
+         send_trailers/2,
          stream_id/0,
          call/2,
          connection/0,
@@ -45,6 +47,7 @@
 
 -record(stream_state, {
           stream_id = undefined :: stream_id(),
+          streams :: h2_stream_set:stream_set(),
           connection = undefined :: undefined | pid(),
           socket = undefined :: sock:socket(),
           state = idle :: stream_state_name(),
@@ -56,13 +59,14 @@
           request_end_headers = false :: boolean(),
           response_headers = [] :: hpack:headers(),
           response_trailers = [] :: hpack:headers(),
-          response_body :: iodata() | undefined,
+          response_body = undefined :: iodata() | undefined,
           response_end_headers = false :: boolean(),
           response_end_stream = false :: boolean(),
           next_state = undefined :: undefined | stream_state_name(),
           promised_stream = undefined :: undefined | state(),
           callback_state = undefined :: any(),
-          callback_mod = undefined :: module()
+          callback_mod = undefined :: module(),
+          type :: client | server
          }).
 
 -type state() :: #stream_state{}.
@@ -70,13 +74,13 @@
 -export_type([state/0, callback_state/0]).
 
 -callback init(
-            Conn :: pid(),
+            Conn :: h2_stream_set:stream_set(),
             StreamId :: stream_id(),
             CallbackOptions :: list()
            ) ->
   {ok, callback_state()}.
 
--callback on_receive_request_headers(
+-callback on_receive_headers(
             Headers :: hpack:headers(),
             CallbackState :: callback_state()) ->
     {ok, NewState :: callback_state()}.
@@ -86,32 +90,60 @@
             CallbackState :: callback_state()) ->
     {ok, NewState :: callback_state()}.
 
--callback on_receive_request_data(
+-callback on_receive_data(
             iodata(),
             CallbackState :: callback_state())->
     {ok, NewState :: callback_state()}.
 
--callback on_request_end_stream(
+-callback on_end_stream(
             CallbackState :: callback_state()) ->
     {ok, NewState :: callback_state()}.
+
+-callback handle_info(
+            Event :: any(),
+            CallbackState :: callback_state()) ->
+    {ok, NewState :: callback_state()}.
+
+-callback terminate(
+            CallbackState :: callback_state()) ->
+    any().
 
 %% Public API
 -spec start_link(
         StreamId :: stream_id(),
+        Streams :: h2_stream_set:stream_set(),
         Connection :: pid(),
         CallbackModule :: module(),
-        CallbackOptions :: list(),
-        Socket :: sock:socket()
+        CallbackOptions :: list()
                   ) ->
                         {ok, pid()} | ignore | {error, term()}.
-start_link(StreamId, Connection, CallbackModule, CallbackOptions, Socket) ->
+start_link(StreamId, Streams, Connection, CallbackModule, CallbackOptions) ->
     gen_statem:start_link(?MODULE,
                           [StreamId,
+                           Streams,
                            Connection,
                            CallbackModule,
-                           CallbackOptions,
-                           Socket],
-                          []).
+                           CallbackOptions],
+                          [{hibernate_after, 10000}]).
+
+
+-spec start(
+        StreamId :: stream_id(),
+        Streams :: h2_stream_set:stream_set(),
+        Connection :: pid(),
+        CallbackModule :: module(),
+        CallbackOptions :: list()
+                  ) ->
+                        {ok, pid()} | ignore | {error, term()}.
+start(StreamId, Streams, Connection, CallbackModule, CallbackOptions) ->
+    gen_statem:start(?MODULE,
+                          [link_connection,
+                           StreamId,
+                           Streams,
+                           Connection,
+                           CallbackModule,
+                           CallbackOptions],
+                          [{hibernate_after, 10000}]).
 
 send_event(Pid, Event) ->
     gen_statem:cast(Pid, Event).
@@ -125,6 +157,11 @@ send_pp(Pid, Headers) ->
                         ok | flow_control.
 send_data(Pid, Frame) ->
     gen_statem:cast(Pid, {send_data, Frame}).
+
+-spec send_trailers(pid(), hpack:headers()) -> ok.
+send_trailers(Pid, Trailers) ->
+    gen_statem:cast(Pid, {send_trailers, Trailers}),
+    ok.
 
 -spec stream_id() -> stream_id().
 stream_id() ->
@@ -146,7 +183,7 @@ send_connection_window_update(Size) ->
     gen_statem:cast(self(), {send_connection_window_update, Size}).
 
 rst_stream(Pid, Code) ->
-    gen_statem:call(Pid, {rst_stream, Code}).
+    gen_statem:cast(Pid, {rst_stream, Code}).
 
 -spec stop(pid()) -> ok.
 stop(Pid) ->
@@ -154,21 +191,48 @@ stop(Pid) ->
 
 init([
       StreamId,
+      Streams,
       ConnectionPid,
-      CB,
-      CBOptions,
-      Socket
+      CB=undefined,
+      _CBOptions
      ]) ->
-    %% TODO: Check for CB implementing this behaviour
-    {ok, CallbackState} = CB:init(ConnectionPid, StreamId, [Socket | CBOptions]),
-
+    erlang:monitor(process, ConnectionPid),
     {ok, idle, #stream_state{
                   callback_mod=CB,
-                  socket=Socket,
                   stream_id=StreamId,
+                  streams=Streams,
                   connection=ConnectionPid,
-                  callback_state=CallbackState
-                 }}.
+                  socket=h2_stream_set:socket(Streams),
+                  type=h2_stream_set:stream_set_type(Streams)
+                 }};
+init([
+      StreamId,
+      Streams,
+      ConnectionPid,
+      CB,
+      CBOptions
+     ]) ->
+    erlang:monitor(process, ConnectionPid),
+    %% don't block stream init with a slow callback init
+    {ok, idle, #stream_state{
+                  callback_mod=CB,
+                  stream_id=StreamId,
+                  streams=Streams,
+                  connection=ConnectionPid,
+                  socket=h2_stream_set:socket(Streams),
+                  type=h2_stream_set:stream_set_type(Streams)
+                 }, [{next_event, info, {init_callback, CBOptions}}]};
+init([
+      link_connection,
+      _StreamId,
+      _Streams,
+      ConnectionPid,
+      _CB,
+      _CBOptions
+     ]=Args) ->
+    link(ConnectionPid),
+    init(tl(Args)).
+
 
 callback_mode() ->
     state_functions.
@@ -183,6 +247,30 @@ callback_mode() ->
 %% PUSH_PROMISE frame with that Stream Id. It's a subtle thing, but it
 %% drove me crazy until I figured it out
 
+callback(undefined, _, _, State) ->
+    {ok, State};
+callback(Mod, Fun, Args, State) ->
+    %% load the module if it isn't already
+    AllArgs = Args ++ [State],
+    erlang:function_exported(Mod, module_info, 0) orelse code:ensure_loaded(Mod),
+    case erlang:function_exported(Mod, Fun, length(AllArgs)) of
+        true ->
+            erlang:apply(Mod, Fun, AllArgs);
+        false ->
+            {ok, State}
+    end.
+
+idle(info, {init_callback, CBOptions},
+     #stream_state{
+        callback_mod=CB,
+        socket=Socket,
+        stream_id=StreamId,
+        streams=Streams
+       }=Stream) ->
+    %% TODO: Check for CB implementing this behaviour
+    {ok, NewCBState} = callback(CB, init, [Streams, StreamId], [Socket | CBOptions]),
+    {next_state, idle, Stream#stream_state{callback_state = NewCBState}};
+
 %% Server 'RECV H'
 idle(cast, {recv_h, Headers},
      #stream_state{
@@ -191,7 +279,7 @@ idle(cast, {recv_h, Headers},
        }=Stream) ->
     case is_valid_headers(request, Headers) of
         ok ->
-            {ok, NewCBState} = CB:on_receive_request_headers(Headers, CallbackState),
+            {ok, NewCBState} = callback(CB, on_receive_headers, [Headers], CallbackState),
             {next_state,
              open,
              Stream#stream_state{
@@ -208,7 +296,7 @@ idle(cast, {send_pp, Headers},
         callback_mod=CB,
         callback_state=CallbackState
        }=Stream) ->
-    {ok, NewCBState} = CB:on_send_push_promise(Headers, CallbackState),
+    {ok, NewCBState} = callback(CB, on_send_push_promise, [Headers], CallbackState),
     {next_state,
      reserved_local,
      Stream#stream_state{
@@ -244,7 +332,7 @@ reserved_local(timeout, _,
                   callback_mod=CB
                   }=Stream) ->
     check_content_length(Stream),
-    {ok, NewCBState} = CB:on_request_end_stream(CallbackState),
+    {ok, NewCBState} = callback(CB, on_end_stream, [], CallbackState),
     {next_state,
      reserved_local,
      Stream#stream_state{
@@ -261,8 +349,7 @@ reserved_local(cast, {send_h, Headers},
 reserved_local(cast, {send_t, Headers},
               #stream_state{
                 }=Stream) ->
-    {next_state,
-     half_closed_remote,
+    {keep_state,
      Stream#stream_state{
        response_trailers=Headers
       }};
@@ -271,19 +358,27 @@ reserved_local(Type, Event, State) ->
 
 reserved_remote(cast, {recv_h, Headers},
                 #stream_state{
+                   callback_mod=CB,
+                   callback_state=CallbackState
                   }=Stream) ->
+    {ok, NewCBState} = callback(CB, on_receive_headers, [Headers], CallbackState),
     {next_state,
      half_closed_local,
      Stream#stream_state{
-       response_headers=Headers
+       response_headers=Headers,
+       callback_state=NewCBState
       }};
 reserved_remote(cast, {recv_t, Headers},
                 #stream_state{
+                   callback_mod=CB,
+                   callback_state=CallbackState
                   }=Stream) ->
+    {ok, NewCBState} = callback(CB, on_receive_headers, [Headers], CallbackState),
     {next_state,
      half_closed_local,
      Stream#stream_state{
-       response_headers=Headers
+       response_headers=Headers,
+       callback_state=NewCBState
       }};
 reserved_remote(Type, Event, State) ->
     handle_event(Type, Event, State).
@@ -295,7 +390,7 @@ open(cast, recv_es,
        }=Stream) ->
     case check_content_length(Stream) of
         ok ->
-            {ok, NewCBState} = CB:on_request_end_stream(CallbackState),
+            {ok, NewCBState} = callback(CB, on_end_stream, [], CallbackState),
             {next_state,
              half_closed_remote,
              Stream#stream_state{
@@ -320,16 +415,25 @@ open(cast, {recv_data,
        }=Stream)
   when ?NOT_FLAG(Flags, ?FLAG_END_STREAM) ->
     Bin = h2_frame_data:data(Payload),
-    {ok, NewCBState} = CB:on_receive_request_data(Bin, CallbackState),
-    {next_state,
-     open,
-     Stream#stream_state{
-       %% TODO: We're storing everything in the state. It's fine for
-       %% some cases, but the decision should be left to the user
-       incoming_frames=queue:in(F, IFQ),
-       request_body_size=Stream#stream_state.request_body_size+L,
-       callback_state=NewCBState
-      }};
+    case CB of
+        undefined ->
+            {next_state,
+             open,
+             Stream#stream_state{
+               %% TODO: We're storing everything in the state. It's fine for
+               %% some cases, but the decision should be left to the user
+               incoming_frames=queue:in(F, IFQ),
+               request_body_size=Stream#stream_state.request_body_size+L
+              }};
+        _ ->
+            {ok, NewCBState} = callback(CB, on_receive_data, [Bin], CallbackState),
+            {next_state,
+             open,
+             Stream#stream_state{
+               request_body_size=Stream#stream_state.request_body_size+L,
+               callback_state=NewCBState
+              }}
+    end;
 open(cast, {recv_data,
       {#frame_header{
           flags=Flags,
@@ -343,40 +447,70 @@ open(cast, {recv_data,
        }=Stream)
   when ?IS_FLAG(Flags, ?FLAG_END_STREAM) ->
     Bin = h2_frame_data:data(Payload),
-    {ok, CallbackState1} = CB:on_receive_request_data(Bin, CallbackState),
-    NewStream = Stream#stream_state{
+    case CB of
+        undefined ->
+            NewStream =
+                Stream#stream_state{
                   incoming_frames=queue:in(F, IFQ),
                   request_body_size=Stream#stream_state.request_body_size+L,
-                  request_end_stream=true,
-                  callback_state=CallbackState1
+                  request_end_stream=true
                  },
-    case check_content_length(NewStream) of
-        ok ->
-            {ok, NewCBState} = CB:on_request_end_stream(CallbackState1),
-            {next_state,
-             half_closed_remote,
-             NewStream#stream_state{
-               callback_state=NewCBState
-              }};
-        rst_stream ->
-            {next_state,
-             closed,
-             NewStream}
-        end;
+            case check_content_length(NewStream) of
+                ok ->
+                    {next_state, half_closed_remote, NewStream};
+                rst_stream ->
+                    {next_state, closed, NewStream}
+            end;
+
+        _ ->
+            {ok, NewCBState} = callback(CB, on_receive_data, [Bin], CallbackState),
+
+            NewStream = Stream#stream_state{
+                          request_body_size=Stream#stream_state.request_body_size+L,
+                          request_end_stream=true,
+                          callback_state=NewCBState
+                         },
+            case check_content_length(NewStream) of
+                ok ->
+                    {ok, NewCBState1} = callback(CB, on_end_stream, [], NewCBState),
+                    {next_state,
+                     half_closed_remote,
+                     NewStream#stream_state{
+                       callback_state=NewCBState1
+                      }};
+                rst_stream ->
+                    {next_state,
+                     closed,
+                     NewStream}
+            end
+    end;
 
 %% Trailers
 open(cast, {recv_h, Trailers},
-     #stream_state{}=Stream) ->
+     #stream_state{type=server}=Stream) ->
     case is_valid_headers(request, Trailers) of
         ok ->
-            {next_state,
-             open,
+            {keep_state,
              Stream#stream_state{
                request_headers=Stream#stream_state.request_headers ++ Trailers
               }};
         {error, Code} ->
             rst_stream_(Code, Stream)
     end;
+open(cast, {recv_h, Headers},
+     #stream_state{type=client,
+                   callback_mod=CB,
+                   callback_state=CallbackState}=Stream) ->
+  case is_valid_headers(response, Headers) of
+      ok ->
+          {ok, NewCBState} = callback(CB, on_receive_headers, [Headers], CallbackState),
+          {keep_state,
+           Stream#stream_state{
+             callback_state=NewCBState,
+             response_headers=Headers}};
+      {error, Code} ->
+          rst_stream_(Code, Stream)
+  end;
 open(cast, {send_data,
       {#frame_header{
           type=?HEADERS,
@@ -412,7 +546,10 @@ open(cast, {send_data,
             _ ->
                 open
         end,
+
     {next_state, NextState, Stream};
+open(_, {send_trailers, Trailers}, Stream) ->
+    send_trailers(open, Trailers, Stream);
 open(cast,
   {send_h, Headers},
   #stream_state{}=Stream) ->
@@ -424,8 +561,7 @@ open(cast,
 open(cast,
   {send_t, Headers},
   #stream_state{}=Stream) ->
-    {next_state,
-     half_closed_local,
+    {keep_state,
      Stream#stream_state{
        response_trailers=Headers
       }};
@@ -444,8 +580,7 @@ half_closed_remote(cast,
 half_closed_remote(cast,
   {send_t, Headers},
   #stream_state{}=Stream) ->
-    {next_state,
-     half_closed_remote,
+    {keep_state,
      Stream#stream_state{
        response_trailers=Headers
       }};
@@ -494,8 +629,9 @@ half_closed_remote(cast,
             {next_state, closed, Stream, 0}
     end;
 
-
-half_closed_remote(cast, _,
+half_closed_remote(_Type, {send_trailers, Trailers}, State) ->
+    send_trailers(half_closed_remote, Trailers, State);
+half_closed_remote(cast, _E,
        #stream_state{}=Stream) ->
     rst_stream_(?STREAM_CLOSED, Stream);
 half_closed_remote(Type, Event, State) ->
@@ -506,24 +642,30 @@ half_closed_remote(Type, Event, State) ->
 %% but that stream may be ready to transition, it'll make sense, I
 %% hope!
 half_closed_local(cast,
-  {recv_h, Headers},
-  #stream_state{}=Stream) ->
+                  {recv_h, Headers},
+                  #stream_state{callback_mod=CB,
+                                callback_state=CallbackState
+                               }=Stream) ->
   case is_valid_headers(response, Headers) of
       ok ->
+          {ok, NewCBState} = callback(CB, on_receive_headers, [Headers], CallbackState),
           {next_state,
            half_closed_local,
            Stream#stream_state{
+             callback_state=NewCBState,
              response_headers=Headers}};
       {error, Code} ->
           rst_stream_(Code, Stream)
   end;
+
 half_closed_local(cast,
   {recv_data,
    {#frame_header{
        flags=Flags,
        type=?DATA
-      },_}=F},
+      }, _}=F},
   #stream_state{
+     callback_mod=undefined,
      incoming_frames=IFQ
      } = Stream) ->
     NewQ = queue:in(F, IFQ),
@@ -532,6 +674,7 @@ half_closed_local(cast,
             Data =
                 [h2_frame_data:data(Payload)
                  || {#frame_header{type=?DATA}, Payload} <- queue:to_list(NewQ)],
+
             {next_state, closed,
              Stream#stream_state{
                incoming_frames=queue:new(),
@@ -544,48 +687,126 @@ half_closed_local(cast,
                incoming_frames=NewQ
               }}
     end;
-
+half_closed_local(cast,
+  {recv_data,
+   {#frame_header{
+       flags=Flags,
+       type=?DATA
+      }, Payload}},
+  #stream_state{
+     callback_mod=CB,
+     callback_state=CallbackState
+     } = Stream) ->
+    Data = h2_frame_data:data(Payload),
+    {ok, NewCBState} = callback(CB, on_receive_data, [Data], CallbackState),
+    case ?IS_FLAG(Flags, ?FLAG_END_STREAM) of
+        true ->
+            {ok, NewCBState1} = callback(CB, on_end_stream, [], NewCBState),
+            {next_state, closed,
+             Stream#stream_state{
+               callback_state=NewCBState1
+              }, 0};
+        _ ->
+            {next_state,
+             half_closed_local,
+             Stream#stream_state{
+               callback_state=NewCBState
+              }}
+    end;
 half_closed_local(cast, recv_es,
                   #stream_state{
                      response_body = undefined,
+                     callback_mod=CB,
+                     callback_state=CallbackState,
                      incoming_frames = Q
                     } = Stream) ->
+    {ok, NewCBState} = callback(CB, on_end_stream, [], CallbackState),
     Data = [h2_frame_data:data(Payload) || {#frame_header{type=?DATA}, Payload} <- queue:to_list(Q)],
     {next_state, closed,
      Stream#stream_state{
        incoming_frames=queue:new(),
-       response_body = Data
+       response_body = Data,
+       callback_state=NewCBState
       }, 0};
 
 half_closed_local(cast, recv_es,
                   #stream_state{
-                     response_body = Data
+                     response_body = Data,
+                     callback_mod=CB,
+                     callback_state=CallbackState
                     } = Stream) ->
+    {ok, NewCBState} = callback(CB, on_end_stream, [], CallbackState),
     {next_state, closed,
      Stream#stream_state{
        incoming_frames=queue:new(),
-       response_body = Data
+       response_body = Data,
+       callback_state=NewCBState
       }, 0};
-
-half_closed_local(_, _,
+half_closed_local(cast, {send_t, _Trailers},
+                  #stream_state{}) ->
+    keep_state_and_data;
+half_closed_local(_T, _E,
        #stream_state{}=Stream) ->
     rst_stream_(?STREAM_CLOSED, Stream);
 half_closed_local(Type, Event, State) ->
     handle_event(Type, Event, State).
 
 closed(timeout, _,
-       #stream_state{}=Stream) ->
-    gen_statem:cast(Stream#stream_state.connection,
-                    {stream_finished,
-                     Stream#stream_state.stream_id,
-                     Stream#stream_state.response_headers,
-                     Stream#stream_state.response_body}),
-    {stop, normal, Stream};
-closed(_, _,
+       #stream_state{stream_id=StreamId, streams=Streams}=StreamState) ->
+    try 
+        Stream = h2_stream_set:get(StreamId, Streams),
+        Type = h2_stream_set:stream_set_type(Streams),
+        case h2_stream_set:type(Stream) of
+            active ->
+                NotifyPid = h2_stream_set:notify_pid(Stream),
+                GarbageOnEnd = h2_stream_set:get_garbage_on_end(Streams),
+                Response =
+                    case {Type, GarbageOnEnd} of
+                        {server, _} -> garbage;
+                        {client, true} -> garbage;
+                        {client, false} -> {StreamState#stream_state.response_headers,
+                                            StreamState#stream_state.response_body,
+                                            StreamState#stream_state.response_trailers}
+                        
+                    end,
+                {_NewStream, _NewStreams} =
+                h2_stream_set:close(
+                  Stream,
+                  Response,
+                  Streams),
+                case {Type, is_pid(NotifyPid)} of
+                    {client, true} ->
+                        NotifyPid ! {'END_STREAM', StreamId};
+                    _ ->
+                        ok
+                end;
+            _ ->
+                ok
+        end
+    catch _:_ ->
+              ok
+    end,
+    {stop, normal, StreamState};
+closed(cast,
+  {send_t, Headers},
+  #stream_state{connection=_Pid,
+                stream_id=_StreamId}=Stream) ->
+   {keep_state,Stream#stream_state{response_trailers=Headers}, 0};
+closed(_T, _E,
        #stream_state{}=Stream) ->
     rst_stream_(?STREAM_CLOSED, Stream);
 closed(Type, Event, State) ->
     handle_event(Type, Event, State).
+
+send_trailers(State, Trailers, Stream=#stream_state{streams=Streams,
+                                                    stream_id=StreamId}) ->
+    h2_connection:actually_send_trailers(Streams, StreamId, Trailers),
+    case State of
+        half_closed_remote ->
+            {next_state, closed, Stream, 0};
+        open ->
+            {next_state, half_closed_local, Stream}
+    end.
 
 handle_event(_, {send_window_update, 0},
              #stream_state{}=Stream) ->
@@ -603,8 +824,6 @@ handle_event(_, {send_connection_window_update, Size},
                  }=State) ->
     h2_connection:send_window_update(ConnPid, Size),
     {keep_state, State};
-handle_event({call,  From}, {rst_stream, ErrorCode}, State=#stream_state{}) ->
-    {keep_state, State, [{reply, From, {ok, rst_stream_(ErrorCode, State)}}]};
 handle_event({call, From}, stream_id, State=#stream_state{stream_id=StreamId}) ->
     {keep_state, State, [{reply, From, StreamId}]};
 handle_event({call, From}, connection, State=#stream_state{connection=Conn}) ->
@@ -613,12 +832,16 @@ handle_event({call, From}, Event, State=#stream_state{callback_mod=CB,
                                                       callback_state=CallbackState}) ->
     {ok, Reply, CallbackState1} = CB:handle_call(Event, CallbackState),
     {keep_state, State#stream_state{callback_state=CallbackState1}, [{reply, From, Reply}]};
+handle_event(cast, {rst_stream, ErrorCode}, State=#stream_state{}) ->
+    rst_stream_(ErrorCode, State);
+handle_event(info, {'DOWN', _Ref, process, Pid, Reason}, #stream_state{connection=Pid}) ->
+    {stop, Reason};
 handle_event(cast, Event, State=#stream_state{callback_mod=CB,
-                                              callback_state=CallbackState}) ->
+                                              callback_state=CallbackState}) when CB /= undefined ->
     CallbackState1 = CB:handle_info(Event, CallbackState),
     {keep_state, State#stream_state{callback_state=CallbackState1}};
 handle_event(info, Event, State=#stream_state{callback_mod=CB,
-                                              callback_state=CallbackState}) ->
+                                              callback_state=CallbackState}) when CB /= undefined ->
      CallbackState1 = CB:handle_info(Event, CallbackState),
     {keep_state, State#stream_state{callback_state=CallbackState1}};
 handle_event(_, _Event, State) ->
@@ -627,9 +850,13 @@ handle_event(_, _Event, State) ->
 code_change(_OldVsn, StateName, State, _Extra) ->
     {ok, StateName, State}.
 
-terminate(normal, _StateName, _State) ->
+terminate(normal, _StateName, _State=#stream_state{callback_mod=CB,
+                                                  callback_state=CallbackState}) ->
+    callback(CB, terminate, [], CallbackState),
     ok;
-terminate(_Reason, _StateName, _State) ->
+terminate(_Reason, _StateName, _State=#stream_state{callback_mod=CB,
+                                                  callback_state=CallbackState}) ->
+    callback(CB, terminate, [], CallbackState),
     ok.
 
 -spec rst_stream_(error_code(), state()) ->

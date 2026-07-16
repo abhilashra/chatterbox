@@ -19,7 +19,9 @@
          start_link/2,
          start_link/3,
          start_link/4,
+         start_link/5,
          start/4,
+         start/5,
          start_ssl_upgrade_link/4,
          stop/1,
          send_request/3,
@@ -70,7 +72,7 @@ start_link(https,Host) ->
 %% both.
 -spec start_link(http | https,
                  string(),
-                 non_neg_integer() | [ssl:ssl_option()]) ->
+                 non_neg_integer() | [ssl:tls_option()]) ->
                         {ok, pid()}
                       | ignore
                       | {error, term()}.
@@ -98,21 +100,30 @@ start_link(https, Host, SSLOptions)
 -spec start_link(http | https,
                  string(),
                  non_neg_integer(),
-                 [ssl:ssl_option()]) ->
+                 [ssl:tls_option()]) ->
                         {ok, pid()}
                       | ignore
                       | {error, term()}.
 start_link(Transport, Host, Port, SSLOptions) ->
+    start_link(Transport, Host, Port, SSLOptions, #{}).
+
+start_link(Transport, Host, Port, SSLOptions, ConnectionSettings) ->
     NewT = case Transport of
                http -> gen_tcp;
                https -> ssl
            end,
-    h2_connection:start_client_link(NewT, Host, Port, SSLOptions, chatterbox:settings(client)).
+    case h2_connection:start_client_link(NewT, Host, Port, SSLOptions, chatterbox:settings(client), ConnectionSettings) of
+        {ok, Pid} ->
+            Streams = h2_connection:get_streams(Pid),
+            {ok, Streams};
+        Other ->
+            Other
+    end.
 
 -spec start(http | https,
                  string(),
                  non_neg_integer(),
-                 [ssl:ssl_option()]) ->
+                 [ssl:tls_option()]) ->
                         {ok, pid()}
                       | ignore
                       | {error, term()}.
@@ -121,17 +132,51 @@ start(Transport, Host, Port, SSLOptions) ->
                http -> gen_tcp;
                https -> ssl
            end,
-    h2_connection:start_client(NewT, Host, Port, SSLOptions, chatterbox:settings(client)).
+    case h2_connection:start_client(NewT, Host, Port, SSLOptions, chatterbox:settings(client), #{}) of
+        {ok, Pid} ->
+            Streams = h2_connection:get_streams(Pid),
+            {ok, Streams};
+        Other ->
+            Other
+    end.
+
+
+-spec start(http | https,
+            string(),
+            non_neg_integer(),
+            [ssl:tls_option()],
+            map()) ->
+          {ok, pid()}
+              | ignore
+              | {error, term()}.
+start(Transport, Host, Port, SSLOptions, ConnectionSettings) ->
+    NewT = case Transport of
+               http -> gen_tcp;
+               https -> ssl
+           end,
+    case h2_connection:start_client(NewT, Host, Port, SSLOptions, chatterbox:settings(client), ConnectionSettings) of
+        {ok, Pid} ->
+            Streams = h2_connection:get_streams(Pid),
+            {ok, Streams};
+        Other ->
+            Other
+    end.
 
 start_ssl_upgrade_link(Host, Port, InitialMessage, SSLOptions) ->
-    h2_connection:start_ssl_upgrade_link(Host, Port, InitialMessage, SSLOptions, chatterbox:settings(client)).
+    case h2_connection:start_ssl_upgrade_link(Host, Port, InitialMessage, SSLOptions, chatterbox:settings(client), #{}) of
+        {ok, Pid} ->
+            Streams = h2_connection:get_streams(Pid),
+            {ok, Streams};
+        Other ->
+            Other
+    end.
 
--spec stop(pid()) -> ok.
+-spec stop(h2_stream_set:stream_set()) -> ok.
 stop(Pid) ->
     h2_connection:stop(Pid).
 
 -spec sync_request(CliPid, Headers, Body) -> Result when
-      CliPid :: pid(), Headers :: hpack:headers(), Body :: binary(),
+      CliPid :: h2_stream_set:stream_set(), Headers :: hpack:headers(), Body :: binary(),
       Result :: {ok, {hpack:headers(), iodata()}}
                  | {error, error_code() | timeout}.
 sync_request(CliPid, Headers, Body) ->
@@ -148,23 +193,21 @@ sync_request(CliPid, Headers, Body) ->
     end.
 
 -spec send_request(CliPid, Headers, Body) -> Result when
-      CliPid :: pid(), Headers :: hpack:headers(), Body :: binary(),
+      CliPid :: h2_stream_set:stream_set(), Headers :: hpack:headers(), Body :: binary(),
       Result :: {ok, stream_id()} | {error, error_code()}.
 send_request(CliPid, Headers, Body) ->
-    case h2_connection:new_stream(CliPid) of
+    case h2_connection:new_stream(CliPid, Headers, Body) of
         {error, _Code} = Err ->
             Err;
-        StreamId ->
-            h2_connection:send_headers(CliPid, StreamId, Headers),
-            h2_connection:send_body(CliPid, StreamId, Body),
+        {StreamId, _} ->
             {ok, StreamId}
     end.
 
 send_ping(CliPid) ->
     h2_connection:send_ping(CliPid).
 
--spec get_response(pid(), stream_id()) ->
-                          {ok, {hpack:header(), iodata()}}
+-spec get_response(h2_stream_set:stream_set(), stream_id()) ->
+                          {ok, {hpack:headers(), iodata(), hpack:headers()}}
                            | not_ready
                            | {error, term()}.
 get_response(CliPid, StreamId) ->

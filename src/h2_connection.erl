@@ -1083,8 +1083,14 @@ send_trailers_(StreamId, Trailers, Opts, Streams) ->
             %% In theory this is a client maybe activating a stream,
             %% but in practice, we've already activated the stream in
             %% new_stream/1
+            error_logger:warning_msg(
+              "h2_connection: dropping trailers for idle stream ~p (peer will "
+              "not receive an end of stream)~n", [StreamId]),
             ok;
         closed ->
+            error_logger:warning_msg(
+              "h2_connection: dropping trailers for closed stream ~p~n",
+              [StreamId]),
             ok
     end.
 

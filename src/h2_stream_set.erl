@@ -1035,18 +1035,45 @@ s_send_what_we_can(MFS, StreamId, StreamFun0, Streams) ->
         {ok, {BytesSent, OldStream, Actions}} ->
             NewSWS = decrement_socket_send_window(BytesSent, Streams),
             case NewSWS < 0 of
+                true when BytesSent =:= 0 ->
+                    %% We consumed no send window, so there is nothing to roll
+                    %% back: the only actions that can be pending here are
+                    %% trailer sends, and trailers are HEADERS frames which
+                    %% are not subject to flow control. Rolling back instead
+                    %% used to re-park the trailers with nothing scheduled to
+                    %% flush them, leaving the stream permanently without its
+                    %% grpc-status (the peer hangs until its deadline).
+                    apply_stream_actions(Actions),
+                    NewSWS;
                 true ->
                     %% if we sent all these bytes the window would be less than 0
                     %% we delved too deep, and too greedily
                     %% try to roll things back
                     ets:insert(Streams#stream_set.table, StreamFun0(OldStream)),
-                    increment_socket_send_window(BytesSent, Streams);
+                    NewSWS1 = increment_socket_send_window(BytesSent, Streams),
+                    %% The rolled-back data (and any trailers parked on the
+                    %% stream) are only picked up again when send_all_we_can
+                    %% runs; on a low-traffic connection nothing else triggers
+                    %% it, so schedule a retry explicitly instead of silently
+                    %% losing the send.
+                    retry_send_soon(Streams),
+                    NewSWS1;
                 false ->
                     %% ok, its now safe to apply these actions
                     apply_stream_actions(Actions),
                     NewSWS
             end
     end.
+
+%% Ask the connection process to re-run send_all_we_can shortly. Used after a
+%% send was rolled back on send-window exhaustion so the queued data/trailers
+%% are guaranteed a retry even if no further WINDOW_UPDATE touches the stream.
+-spec retry_send_soon(stream_set()) -> ok.
+retry_send_soon(#stream_set{connection=Conn}) when is_pid(Conn) ->
+    _ = erlang:send_after(10, Conn, send_all_we_can),
+    ok;
+retry_send_soon(_) ->
+    ok.
 
 apply_stream_actions([]) ->
     ok;
@@ -1112,7 +1139,18 @@ queued_data(_) ->
     undefined.
 
 update_trailers(Trailers, Stream=#active_stream{}) ->
-    Stream#active_stream{trailers=Trailers}.
+    Stream#active_stream{trailers=Trailers};
+update_trailers(_Trailers, Stream) ->
+    %% Stream is idle or closed, cannot park trailers. This can happen
+    %% when the stream closes before trailers are sent; without this
+    %% clause the update crashes with function_clause inside the
+    %% connection process, tearing down every stream on the connection.
+    %% NB: this runs inside an optimistic-CAS update and may be retried,
+    %% so the warning can occasionally be emitted more than once.
+    error_logger:warning_msg(
+      "h2_stream_set: cannot park trailers, stream ~p is ~p~n",
+      [stream_id(Stream), type(Stream)]),
+    Stream.
 
 update_data_queue(
   NewBody,
